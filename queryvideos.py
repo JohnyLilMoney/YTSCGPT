@@ -1,108 +1,120 @@
 import os
-from typing import Optional
-import re
-import requests
-from db import addVideo
+from typing import NamedTuple, Optional
 
+import requests
 from dotenv import load_dotenv
+
+from db import addChannel, addVideo
+
 load_dotenv()
 API_KEY = os.getenv("YT_API_KEY")
 
-from db import DB_PATH, init_db, saveCommentsAndTranscript, getUnprocessedVideos
-if not os.path.exists(DB_PATH):
-    print(f"Database file '{DB_PATH}' niet gevonden. Wordt aangemaakt...")
-    init_db()
-else:
-    print(f"Database file '{DB_PATH}' gevonden.")
+PLAYLIST_ITEMS_URL = "https://www.googleapis.com/youtube/v3/playlistItems"
+PAGE_SIZE = 50
 
-import re
-import requests
-from datetime import datetime, timedelta, timezone
+DEFAULT_PLAYLIST_PREFIXES = ("UUPS", "UUSH")
 
-import re
-import requests
 
-def parse_duration_seconds(duration_str):
-    match = re.fullmatch(
-        r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?",
-        duration_str
+def get_playlist_prefixes() -> tuple:
+    raw = os.getenv("YT_SHORTS_PLAYLIST_PREFIXES")
+    if raw:
+        return tuple(p.strip() for p in raw.split(",") if p.strip())
+    return DEFAULT_PLAYLIST_PREFIXES
+
+
+def shorts_playlist_id(channel_id: str, prefix: str) -> str:
+    if not channel_id.startswith("UC"):
+        raise ValueError(f"Not a channel id (expected UC...): {channel_id}")
+    return prefix + channel_id[2:]
+
+
+class ChannelResult(NamedTuple):
+    fetched: int
+    added: int
+    prefix: Optional[str]
+
+
+def _list_playlist(playlist_id: str, batches: int) -> list:
+    items, token = [], None
+    for _ in range(batches):
+        resp = requests.get(
+            PLAYLIST_ITEMS_URL,
+            params={
+                "part": "snippet",
+                "playlistId": playlist_id,
+                "maxResults": PAGE_SIZE,
+                "pageToken": token,
+                "key": API_KEY,
+            },
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+
+        for entry in data.get("items", []):
+            snip = entry.get("snippet", {})
+            video_id = snip.get("resourceId", {}).get("videoId")
+            title = snip.get("title", "")
+            if not video_id or title in ("Private video", "Deleted video"):
+                continue
+            items.append({
+                "id": video_id,
+                "title": title,
+                "description": snip.get("description", ""),
+                "channel_name": snip.get("videoOwnerChannelTitle", ""),
+            })
+
+        token = data.get("nextPageToken")
+        if not token:
+            break
+    return items
+
+
+def fetch_channel_shorts(channel_id: str, batches: int = 1, prefixes: Optional[tuple] = None):
+    for prefix in (prefixes or get_playlist_prefixes()):
+        try:
+            items = _list_playlist(shorts_playlist_id(channel_id, prefix), batches)
+        except requests.HTTPError as e:
+            if e.response is not None and e.response.status_code == 404:
+                continue
+            raise
+        if items:
+            return items, prefix
+    return [], None
+
+def queryChannelShorts(
+    channel_id: str,
+    batches: int = 1,
+    channel_name: Optional[str] = None,
+) -> ChannelResult:
+    if batches < 1:
+        raise ValueError("batches must be >= 1")
+
+    items, prefix = fetch_channel_shorts(channel_id, batches)
+
+    name = (
+        channel_name
+        or next((i["channel_name"] for i in items if i["channel_name"]), None)
+        or channel_id
     )
+    addChannel(channel_id, name)
 
-    if not match:
-        return 0
+    added = 0
+    for item in items:
+        result = addVideo(item["id"], item["title"], item["description"], channel_id)
+        if result.endswith("added successfully."):  # matches db.addVideo's return text
+            added += 1
 
-    hours = int(match.group(1) or 0)
-    minutes = int(match.group(2) or 0)
-    seconds = int(match.group(3) or 0)
-
-    return hours * 3600 + minutes * 60 + seconds
-
-def has_shorts_tag(item):
-    snippet = item.get("snippet", {})
-
-    tags = snippet.get("tags", [])
-
-    for tag in tags:
-        if tag.lower().strip().lstrip("#") == "shorts":
-            return True
-
-    text = (
-        snippet.get("title", "") + " " +
-        snippet.get("description", "")
-    )
-
-    return bool(re.search(r"#shorts\b", text, re.IGNORECASE))
-
-def chartsList(
-    category_id: Optional[int] = None,
-    region="US",
-    max_results=50,
-    max_seconds=180,
-    published_after: Optional[str] = None,
-    published_before: Optional[str] = None,
-):
-    params = {
-        "part": "snippet,contentDetails,statistics",
-        "chart": "mostPopular",
-        "regionCode": region,
-        "maxResults": max_results,
-        "key": API_KEY,
-    }
-
-    if category_id is not None:
-        params["videoCategoryId"] = category_id
-
-    if published_after:
-        params["publishedAfter"] = published_after
-    else:
-        print("No 'published_after' parameter provided. Repeated calls can return the same videos.")
-    if published_before:
-        params["publishedBefore"] = published_before
-    else:
-        print("No 'published_before' parameter provided. Repeated calls can return the same videos.")
-
-    resp = requests.get("https://www.googleapis.com/youtube/v3/videos", params=params, timeout=15)
-    resp.raise_for_status()
-
-    data = resp.json()
-
-    shorts = []
-    for item in data.get("items", []):
-        duration_iso = item.get("contentDetails", {}).get("duration", "")
-        duration = parse_duration_seconds(duration_iso)
-
-        if duration == 0 or duration > max_seconds:
-            continue
-        if has_shorts_tag(item):
-            shorts.append(item)
-
-    return shorts
+    return ChannelResult(fetched=len(items), added=added, prefix=prefix)
 
 if __name__ == "__main__":
-    shorts = chartsList(region="US", max_results=50)
-    print(f"Got {len(shorts)} likely Shorts out of 50 candidates\n")
-    for short in shorts:
-        video_id = short.get("id")
-        title = short.get("snippet", {}).get("title", "")
-        print(f"Video ID: {video_id}, Title: {title}")
-        addVideo(video_id, title, description=short.get("snippet", {}).get("description", ""), author=short.get("snippet", {}).get("channelTitle", ""))
+    import sys
+    from db import DB_PATH, init_db
+
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+    if not os.path.exists(DB_PATH):
+        init_db()
+
+    channel = sys.argv[1] if len(sys.argv) > 1 else "UCX6OQ3DkcsbYNE6H8uQQuVA"
+    n_batches = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+    print(queryChannelShorts(channel, batches=n_batches))
