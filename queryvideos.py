@@ -102,7 +102,7 @@ def queryChannelShorts(
     added = 0
     for item in items:
         result = addVideo(item["id"], item["title"], item["description"], channel_id)
-        if result.endswith("added successfully."):  # matches db.addVideo's return text
+        if result.endswith("added successfully."):
             added += 1
 
     return ChannelResult(fetched=len(items), added=added, prefix=prefix)
