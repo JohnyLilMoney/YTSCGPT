@@ -87,3 +87,13 @@ def addVideo(video_id, title, description, author):
         except sqlite3.Error as e:
             db.rollback()
             return f"Failed to add video {video_id}: {e}"
+
+def removeVideo(video_id):
+    with sqlite3.connect(DB_PATH) as db:
+        try:
+            db.execute("DELETE FROM videos WHERE id = ?", (video_id,))
+            db.commit()
+            return f"Video {video_id} and its comments removed successfully."
+        except sqlite3.Error as e:
+            db.rollback()
+            return f"Failed to remove video {video_id}: {e}"

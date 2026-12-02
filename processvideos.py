@@ -2,13 +2,13 @@ COMMENTS_PER_VIDEO = 10
 
 import os
 import requests
-from youtube_transcript_api import YouTubeTranscriptApi
+from youtube_transcript_api import YouTubeTranscriptApi, TranscriptsDisabled
 
 from dotenv import load_dotenv
 load_dotenv()
 API_KEY = os.getenv("YT_API_KEY")
 
-from db import DB_PATH, init_db, saveCommentsAndTranscript, getUnprocessedVideos
+from db import DB_PATH, init_db, saveCommentsAndTranscript, getUnprocessedVideos, removeVideo
 if not os.path.exists(DB_PATH):
     print(f"Database file '{DB_PATH}' niet gevonden. Wordt aangemaakt...")
     init_db()
@@ -16,34 +16,29 @@ else:
     print(f"Database file '{DB_PATH}' gevonden.")
 
 def getTranscript(video_id):
-    try:
-        api = YouTubeTranscriptApi()
-        transcript_list = api.list(video_id)
+    api = YouTubeTranscriptApi()
 
+    try:
+        transcript_list = api.list(video_id)
+        transcript_obj = next(
+            t for t in transcript_list if not t.is_generated
+        )
+    except TranscriptsDisabled:
+        return ""
+    except StopIteration:
         try:
             transcript_obj = next(
-                transcript for transcript in transcript_list
-                if not transcript.is_generated
+                t for t in transcript_list if t.language_code.startswith('en')
             )
         except StopIteration:
-            print("No manual transcript found, trying generated transcript...")
+            transcript_obj = next(iter(transcript_list))
 
-            transcript_obj = next(
-                transcript for transcript in transcript_list
-                if transcript.is_generated
-            )
+    transcript = transcript_obj.fetch()
 
-        transcript = transcript_obj.fetch()
-
-        return "\n".join(
-            f"{snippet.start}: {snippet.text}"
-            for snippet in transcript
-        )
-
-    except Exception as e:
-        print(f"Error retrieving transcript for {video_id}: {e}")
-        return ""
-
+    return "\n".join(
+        f"{snippet.start}: {snippet.text}"
+        for snippet in transcript
+    )
 
 def getComments(video_id, amount):
     url = "https://www.googleapis.com/youtube/v3/commentThreads"
@@ -93,8 +88,10 @@ def getComments(video_id, amount):
 
 def processVideo(video_id, comment_amount):
     if not video_id:
+        removeVideo(video_id)  
         return "Video ID is required."
     if comment_amount <= 0:
+        removeVideo(video_id)  
         return "Comment amount must be greater than 0."    
 
     transcript = getTranscript(video_id)
@@ -107,5 +104,6 @@ def processVideo(video_id, comment_amount):
 
     return saveCommentsAndTranscript(video_id, transcript, comments)
 
-for video_id in getUnprocessedVideos():
-    print(processVideo(video_id, COMMENTS_PER_VIDEO))
+if __name__ == "__main__":
+    for video_id in getUnprocessedVideos():
+        print(processVideo(video_id, COMMENTS_PER_VIDEO))
